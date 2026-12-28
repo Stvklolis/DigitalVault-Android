@@ -55,6 +55,7 @@ data class VaultEntry(val id: String, val title: String, val category: String, v
 }
 
 @Composable
+// Keep password derivation and encrypted vault I/O off the main thread.
 private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: BiometricVault) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
