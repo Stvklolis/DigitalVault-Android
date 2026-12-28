@@ -1,0 +1,265 @@
+package gr.digitalvault.app
+
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import kotlinx.coroutines.delay
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+class MainActivity : FragmentActivity() {
+    var lastInteractionAt: Long = System.currentTimeMillis()
+        private set
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        lastInteractionAt = System.currentTimeMillis()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        setContent { VaultApp(this, VaultCrypto(this), BiometricVault(this)) }
+    }
+}
+
+data class VaultEntry(val id: String, val title: String, val category: String, val username: String, val password: String, val notes: String) {
+    fun toJson() = JSONObject().put("id", id).put("title", title).put("category", category).put("username", username).put("password", password).put("notes", notes)
+    companion object { fun fromJson(o: JSONObject) = VaultEntry(o.optString("id", UUID.randomUUID().toString()), o.optString("title"), o.optString("category", "Γενικά"), o.optString("username"), o.optString("password"), o.optString("notes")) }
+}
+
+@Composable
+private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: BiometricVault) {
+    val context = LocalContext.current
+    var dark by remember { mutableStateOf(true) }
+    var master by remember { mutableStateOf<ByteArray?>(null) }
+    var entries by remember { mutableStateOf(listOf<VaultEntry>()) }
+    var recoveryToShow by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf("") }
+    var showAdd by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<VaultEntry?>(null) }
+    var recoveryMode by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    var revealIds by remember { mutableStateOf(setOf<String>()) }
+    var biometricEnabled by remember { mutableStateOf(biometric.isEnabled()) }
+
+    val lockVault = {
+        master?.fill(0)
+        master = null
+        entries = emptyList()
+        revealIds = emptySet()
+    }
+
+    DisposableEffect(activity, master) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && master != null) lockVault()
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(master) {
+        while (master != null) {
+            delay(5_000)
+            if (System.currentTimeMillis() - activity.lastInteractionAt >= 120_000) lockVault()
+        }
+    }
+    val colors = if (dark) darkColorScheme(primary = Color(0xFFD5B36A), background = Color(0xFF101820), surface = Color(0xFF1B2732), onSurface = Color(0xFFE9EDF0)) else lightColorScheme(primary = Color(0xFF806020), background = Color(0xFFF4F1E9), surface = Color.White)
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(crypto.exportEncryptedBackup()) } }.onFailure { error = it.message ?: "Αποτυχία εξαγωγής." }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input -> crypto.importEncryptedBackup(input.readBytes()) }
+                ?: throw IllegalStateException("Δεν ήταν δυνατή η ανάγνωση του αντιγράφου.")
+            biometric.disable()
+            biometricEnabled = false
+            lockVault()
+            error = "Η επαναφορά ολοκληρώθηκε. Ξεκλείδωσε με το PIN ή το κλειδί ανάκτησης του αντιγράφου."
+        }.onFailure { error = it.message ?: "Αποτυχία εισαγωγής." }
+    }
+
+    MaterialTheme(colorScheme = colors) {
+        Surface(Modifier.fillMaxSize(), color = colors.background) {
+            if (master == null) {
+                AccessScreen(
+                    exists = crypto.exists(), recoveryMode = recoveryMode,
+                    onRecoveryMode = { recoveryMode = it },
+                    onCreate = { pin -> runCatching { recoveryToShow = crypto.create(pin).recoveryKey; master = crypto.unlockWithPin(pin); entries = emptyList() }.onFailure { error = it.message ?: "Σφάλμα δημιουργίας." } },
+                    onUnlock = { secret -> runCatching { master = if (recoveryMode) crypto.unlockWithRecovery(secret) else crypto.unlockWithPin(secret); entries = parseEntries(crypto.load(master!!)); recoveryMode = false }.onFailure { error = it.message ?: "Αποτυχία ξεκλειδώματος." } },
+                    error = error, onErrorDismiss = { error = "" }, onValidationError = { error = it }, dark = dark, onTheme = { dark = !dark },
+                    biometricAvailable = biometric.isAvailable(), biometricEnabled = biometricEnabled,
+                    onBiometricUnlock = {
+                        runCatching { biometric.beginUnlock() }.onSuccess { cipher ->
+                            showBiometricPrompt(activity, cipher, "Ξεκλείδωμα χρηματοκιβωτίου", "Χρησιμοποίησε το βιομετρικό σου στοιχείο", { authenticatedCipher ->
+                                runCatching {
+                                    master = biometric.finishUnlock(authenticatedCipher)
+                                    entries = parseEntries(crypto.load(master!!))
+                                }.onFailure { error = it.message ?: "Αποτυχία βιομετρικού ξεκλειδώματος." }
+                            }, { error = it })
+                        }.onFailure { error = it.message ?: "Το βιομετρικό ξεκλείδωμα δεν είναι διαθέσιμο." }
+                    }
+                )
+            } else {
+                VaultHome(
+                    entries = entries, search = search, onSearch = { search = it }, dark = dark, onTheme = { dark = !dark },
+                    revealIds = revealIds, onReveal = { id -> revealIds = if (id in revealIds) revealIds - id else revealIds + id },
+                    onAdd = { editing = null; showAdd = true }, onEdit = { editing = it; showAdd = true },
+                    onDelete = { item -> entries = entries.filterNot { it.id == item.id }; crypto.save(master!!, entriesJson(entries)) },
+                    onBackup = { exportLauncher.launch("digital-vault-backup.dvb") },
+                    onRestore = { importLauncher.launch(arrayOf("application/octet-stream", "*/*")) },
+                    onEnableBiometric = {
+                        runCatching { biometric.beginEnrollment(master!!) }.onSuccess { cipher ->
+                            showBiometricPrompt(activity, cipher, "Ενεργοποίηση βιομετρικού", "Επιβεβαίωσε την ταυτότητά σου", { authenticatedCipher ->
+                                runCatching { biometric.finishEnrollment(authenticatedCipher); biometricEnabled = biometric.isEnabled() }
+                                    .onFailure { error = it.message ?: "Αποτυχία ενεργοποίησης." }
+                            }, { error = it; biometric.disable() })
+                        }.onFailure { error = it.message ?: "Το βιομετρικό δεν υποστηρίζεται." }
+                    },
+                    onDisableBiometric = { biometric.disable(); biometricEnabled = false },
+                    biometricAvailable = biometric.isAvailable(), biometricEnabled = biometricEnabled,
+                    onLock = lockVault, error = error, onErrorDismiss = { error = "" }
+                )
+                if (showAdd) EntryDialog(editing, onDismiss = { showAdd = false }, onSave = { item ->
+                    entries = if (entries.any { it.id == item.id }) entries.map { if (it.id == item.id) item else it } else entries + item
+                    crypto.save(master!!, entriesJson(entries)); showAdd = false
+                })
+            }
+            recoveryToShow?.let { key ->
+                AlertDialog(onDismissRequest = { recoveryToShow = null }, title = { Text("Κλειδί ανάκτησης") },
+                    text = { Column { Text("Φύλαξέ το σε ασφαλές μέρος. Εμφανίζεται μόνο τώρα και απαιτείται αν ξεχάσεις το PIN."); Spacer(Modifier.height(12.dp)); Text(key, style = MaterialTheme.typography.titleMedium) } },
+                    confirmButton = { TextButton(onClick = { recoveryToShow = null }) { Text("Το αποθήκευσα") } })
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccessScreen(exists: Boolean, recoveryMode: Boolean, onRecoveryMode: (Boolean) -> Unit, onCreate: (String) -> Unit, onUnlock: (String) -> Unit, error: String, onErrorDismiss: () -> Unit, onValidationError: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, biometricAvailable: Boolean, biometricEnabled: Boolean, onBiometricUnlock: () -> Unit) {
+    var secret by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var show by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { IconButton(onClick = onTheme) { Icon(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode, "Theme") } }
+        Icon(Icons.Default.Security, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(72.dp))
+        Spacer(Modifier.height(16.dp))
+        Text("ΤΟ ΨΗΦΙΑΚΟ ΜΟΥ", style = MaterialTheme.typography.titleLarge)
+        Text("ΧΡΗΜΑΤΟΚΙΒΩΤΙΟ", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(28.dp))
+        Text(if (!exists) "Δημιουργία χρηματοκιβωτίου" else if (recoveryMode) "Ανάκτηση πρόσβασης" else "Ξεκλείδωμα", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(secret, { secret = it }, label = { Text(if (!exists || !recoveryMode) "PIN (τουλάχιστον 6 ψηφία)" else "Κλειδί ανάκτησης") }, singleLine = true,
+            visualTransformation = if (show || recoveryMode) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = if (recoveryMode) KeyboardType.Ascii else KeyboardType.NumberPassword), trailingIcon = { IconButton(onClick = { show = !show }) { Icon(Icons.Default.Visibility, "Show") } }, modifier = Modifier.fillMaxWidth())
+        if (!exists) OutlinedTextField(confirm, { confirm = it }, label = { Text("Επιβεβαίωση PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = { if (!exists) { if (secret != confirm) onValidationError("Τα PIN δεν είναι ίδια.") else onCreate(secret) } else onUnlock(secret) }, modifier = Modifier.fillMaxWidth().height(52.dp), enabled = secret.isNotBlank() && (exists || confirm.isNotBlank())) { Text(if (!exists) "Δημιουργία" else "Συνέχεια") }
+        if (exists && biometricAvailable && biometricEnabled && !recoveryMode) {
+            OutlinedButton(onClick = onBiometricUnlock, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Fingerprint, null); Spacer(Modifier.width(8.dp)); Text("Βιομετρικό ξεκλείδωμα")
+            }
+        }
+        if (exists) TextButton(onClick = { onRecoveryMode(!recoveryMode); secret = "" }) { Text(if (recoveryMode) "Επιστροφή στο PIN" else "Ξέχασα το PIN – Ανάκτηση") }
+        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp))
+        Spacer(Modifier.height(24.dp))
+        Text("Τα δεδομένα αποθηκεύονται τοπικά και κρυπτογραφούνται στη συσκευή.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f))
+    }
+}
+
+@Composable
+private fun VaultHome(entries: List<VaultEntry>, search: String, onSearch: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, revealIds: Set<String>, onReveal: (String) -> Unit, onAdd: () -> Unit, onEdit: (VaultEntry) -> Unit, onDelete: (VaultEntry) -> Unit, onBackup: () -> Unit, onRestore: () -> Unit, onEnableBiometric: () -> Unit, onDisableBiometric: () -> Unit, biometricAvailable: Boolean, biometricEnabled: Boolean, onLock: () -> Unit, error: String, onErrorDismiss: () -> Unit) {
+    var confirmRestore by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) { Text("ΤΟ ΨΗΦΙΑΚΟ ΜΟΥ", style = MaterialTheme.typography.titleMedium); Text("ΧΡΗΜΑΤΟΚΙΒΩΤΙΟ", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge) }
+            IconButton(onClick = onTheme) { Icon(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode, "Theme") }
+            IconButton(onClick = onLock) { Icon(Icons.Default.Lock, "Lock") }
+        }
+        Spacer(Modifier.height(14.dp))
+        if (biometricAvailable) {
+            TextButton(onClick = if (biometricEnabled) onDisableBiometric else onEnableBiometric, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Fingerprint, null); Spacer(Modifier.width(6.dp))
+                Text(if (biometricEnabled) "Απενεργοποίηση βιομετρικού" else "Ενεργοποίηση βιομετρικού ξεκλειδώματος")
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onBackup, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Backup, null); Spacer(Modifier.width(6.dp)); Text("Backup") }
+            OutlinedButton(onClick = { confirmRestore = true }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Restore, null); Spacer(Modifier.width(6.dp)); Text("Επαναφορά") }
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(search, onSearch, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Αναζήτηση...") }, leadingIcon = { Icon(Icons.Default.Search, null) })
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("Οι καταχωρίσεις (${entries.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); FilledTonalButton(onClick = onAdd) { Icon(Icons.Default.Add, null); Text("Νέα") } }
+        Spacer(Modifier.height(8.dp))
+        val filtered = entries.filter { (it.title + it.category + it.username + it.notes).contains(search, true) }
+        if (filtered.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(if (entries.isEmpty()) "Το χρηματοκιβώτιο είναι άδειο.\nΠρόσθεσε την πρώτη καταχώριση." else "Δεν βρέθηκαν αποτελέσματα.", color = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f)) }
+        else LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(filtered, key = { it.id }) { item ->
+                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(item.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+                            IconButton(onClick = { onEdit(item) }) { Icon(Icons.Default.Edit, "Edit") }
+                            IconButton(onClick = { onDelete(item) }) { Icon(Icons.Default.Delete, "Delete") }
+                        }
+                        if (item.username.isNotBlank()) Text("Username: ${item.username}")
+                        if (item.password.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) { Text("Password: "); Text(if (item.id in revealIds) item.password else "••••••••", modifier = Modifier.weight(1f)); IconButton(onClick = { onReveal(item.id) }) { Icon(if (item.id in revealIds) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Reveal") } }
+                        if (item.notes.isNotBlank()) Text(item.notes, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+        if (confirmRestore) AlertDialog(
+            onDismissRequest = { confirmRestore = false },
+            title = { Text("Επαναφορά αντιγράφου") },
+            text = { Text("Τα υπάρχοντα δεδομένα θα αντικατασταθούν από το κρυπτογραφημένο αντίγραφο. Συνέχεια;") },
+            confirmButton = { TextButton(onClick = { confirmRestore = false; onRestore() }) { Text("Συνέχεια") } },
+            dismissButton = { TextButton(onClick = { confirmRestore = false }) { Text("Ακύρωση") } }
+        )
+        if (error.isNotBlank()) AlertDialog(onDismissRequest = onErrorDismiss, confirmButton = { TextButton(onClick = onErrorDismiss) { Text("OK") } }, text = { Text(error) })
+    }
+}
+
+@Composable
+private fun EntryDialog(existing: VaultEntry?, onDismiss: () -> Unit, onSave: (VaultEntry) -> Unit) {
+    var title by remember { mutableStateOf(existing?.title ?: "") }
+    var category by remember { mutableStateOf(existing?.category ?: "Κωδικοί") }
+    var username by remember { mutableStateOf(existing?.username ?: "") }
+    var password by remember { mutableStateOf(existing?.password ?: "") }
+    var notes by remember { mutableStateOf(existing?.notes ?: "") }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text(if (existing == null) "Νέα καταχώριση" else "Επεξεργασία") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(title, { title = it }, label = { Text("Τίτλος") }, singleLine = true)
+            var expanded by remember { mutableStateOf(false) }
+            Box { OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text("Κατηγορία: $category") }; DropdownMenu(expanded, { expanded = false }) { listOf("Κωδικοί", "Σημειώσεις", "Τραπεζικά", "Έγγραφα", "Προσωπικά", "Γενικά").forEach { DropdownMenuItem(text = { Text(it) }, onClick = { category = it; expanded = false }) } } }
+            OutlinedTextField(username, { username = it }, label = { Text("Username / Στοιχείο") }, singleLine = true)
+            OutlinedTextField(password, { password = it }, label = { Text("Κωδικός / Αριθμός") }, singleLine = true)
+            OutlinedTextField(notes, { notes = it }, label = { Text("Σημειώσεις") }, minLines = 2)
+        } }, confirmButton = { Button(onClick = { if (title.isNotBlank()) onSave(VaultEntry(existing?.id ?: UUID.randomUUID().toString(), title.trim(), category, username, password, notes)) }, enabled = title.isNotBlank()) { Text("Αποθήκευση") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Ακύρωση") } })
+}
+
+private fun parseEntries(json: String): List<VaultEntry> = runCatching { val array = JSONArray(json); (0 until array.length()).map { VaultEntry.fromJson(array.getJSONObject(it)) } }.getOrDefault(emptyList())
+private fun entriesJson(entries: List<VaultEntry>) = JSONArray().apply { entries.forEach { put(it.toJson()) } }.toString()
