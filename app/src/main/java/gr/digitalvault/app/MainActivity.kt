@@ -148,7 +148,12 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                 )
                 if (showAdd) EntryDialog(editing, categories, onDismiss = { showAdd = false }, onSave = { item ->
                     entries = if (entries.any { it.id == item.id }) entries.map { if (it.id == item.id) item else it } else entries + item
-                    crypto.save(master!!, entriesJson(entries)); showAdd = false
+                    crypto.save(master!!, vaultJson(entries, categories)); showAdd = false
+                })
+                if (showCategories) CategoryDialog(categories, entries, onDismiss = { showCategories = false }, onSave = { names, updatedEntries ->
+                    categories = names
+                    entries = updatedEntries
+                    crypto.save(master!!, vaultJson(entries, categories))
                 })
             }
             recoveryToShow?.let { key ->
