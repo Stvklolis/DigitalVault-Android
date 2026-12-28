@@ -57,6 +57,8 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
     var dark by remember { mutableStateOf(true) }
     var master by remember { mutableStateOf<ByteArray?>(null) }
     var entries by remember { mutableStateOf(listOf<VaultEntry>()) }
+    var categories by remember { mutableStateOf(defaultCategories) }
+    var showCategories by remember { mutableStateOf(false) }
     var recoveryToShow by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
@@ -110,7 +112,7 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                     exists = crypto.exists(), recoveryMode = recoveryMode,
                     onRecoveryMode = { recoveryMode = it },
                     onCreate = { pin -> runCatching { recoveryToShow = crypto.create(pin).recoveryKey; master = crypto.unlockWithPin(pin); entries = emptyList() }.onFailure { error = it.message ?: "Σφάλμα δημιουργίας." } },
-                    onUnlock = { secret -> runCatching { master = if (recoveryMode) crypto.unlockWithRecovery(secret) else crypto.unlockWithPin(secret); entries = parseEntries(crypto.load(master!!)); recoveryMode = false }.onFailure { error = it.message ?: "Αποτυχία ξεκλειδώματος." } },
+                    onUnlock = { secret -> runCatching { master = if (recoveryMode) crypto.unlockWithRecovery(secret) else crypto.unlockWithPin(secret); loadVault(crypto.load(master!!)).also { entries = it.first; categories = it.second }; recoveryMode = false }.onFailure { error = it.message ?: "Αποτυχία ξεκλειδώματος." } },
                     error = error, onErrorDismiss = { error = "" }, onValidationError = { error = it }, dark = dark, onTheme = { dark = !dark },
                     biometricAvailable = biometric.isAvailable(), biometricEnabled = biometricEnabled,
                     onBiometricUnlock = {
@@ -118,7 +120,7 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                             showBiometricPrompt(activity, cipher, "Ξεκλείδωμα χρηματοκιβωτίου", "Χρησιμοποίησε το βιομετρικό σου στοιχείο", { authenticatedCipher ->
                                 runCatching {
                                     master = biometric.finishUnlock(authenticatedCipher)
-                                    entries = parseEntries(crypto.load(master!!))
+                                    loadVault(crypto.load(master!!)).also { entries = it.first; categories = it.second }
                                 }.onFailure { error = it.message ?: "Αποτυχία βιομετρικού ξεκλειδώματος." }
                             }, { error = it })
                         }.onFailure { error = it.message ?: "Το βιομετρικό ξεκλείδωμα δεν είναι διαθέσιμο." }
@@ -129,7 +131,7 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                     entries = entries, search = search, onSearch = { search = it }, dark = dark, onTheme = { dark = !dark },
                     revealIds = revealIds, onReveal = { id -> revealIds = if (id in revealIds) revealIds - id else revealIds + id },
                     onAdd = { editing = null; showAdd = true }, onEdit = { editing = it; showAdd = true },
-                    onDelete = { item -> entries = entries.filterNot { it.id == item.id }; crypto.save(master!!, entriesJson(entries)) },
+                    onDelete = { item -> entries = entries.filterNot { it.id == item.id }; crypto.save(master!!, vaultJson(entries, categories)) },
                     onBackup = { exportLauncher.launch("digital-vault-backup.dvb") },
                     onRestore = { importLauncher.launch(arrayOf("application/octet-stream", "*/*")) },
                     onEnableBiometric = {
@@ -142,9 +144,9 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                     },
                     onDisableBiometric = { biometric.disable(); biometricEnabled = false },
                     biometricAvailable = biometric.isAvailable(), biometricEnabled = biometricEnabled,
-                    onLock = lockVault, error = error, onErrorDismiss = { error = "" }
+                    onLock = lockVault, error = error, onErrorDismiss = { error = "" }, onManageCategories = { showCategories = true }
                 )
-                if (showAdd) EntryDialog(editing, onDismiss = { showAdd = false }, onSave = { item ->
+                if (showAdd) EntryDialog(editing, categories, onDismiss = { showAdd = false }, onSave = { item ->
                     entries = if (entries.any { it.id == item.id }) entries.map { if (it.id == item.id) item else it } else entries + item
                     crypto.save(master!!, entriesJson(entries)); showAdd = false
                 })
@@ -190,7 +192,7 @@ private fun AccessScreen(exists: Boolean, recoveryMode: Boolean, onRecoveryMode:
 }
 
 @Composable
-private fun VaultHome(entries: List<VaultEntry>, search: String, onSearch: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, revealIds: Set<String>, onReveal: (String) -> Unit, onAdd: () -> Unit, onEdit: (VaultEntry) -> Unit, onDelete: (VaultEntry) -> Unit, onBackup: () -> Unit, onRestore: () -> Unit, onEnableBiometric: () -> Unit, onDisableBiometric: () -> Unit, biometricAvailable: Boolean, biometricEnabled: Boolean, onLock: () -> Unit, error: String, onErrorDismiss: () -> Unit) {
+private fun VaultHome(entries: List<VaultEntry>, search: String, onSearch: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, revealIds: Set<String>, onReveal: (String) -> Unit, onAdd: () -> Unit, onEdit: (VaultEntry) -> Unit, onDelete: (VaultEntry) -> Unit, onBackup: () -> Unit, onRestore: () -> Unit, onEnableBiometric: () -> Unit, onDisableBiometric: () -> Unit, biometricAvailable: Boolean, biometricEnabled: Boolean, onLock: () -> Unit, error: String, onErrorDismiss: () -> Unit, onManageCategories: () -> Unit) {
     var confirmRestore by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -212,7 +214,7 @@ private fun VaultHome(entries: List<VaultEntry>, search: String, onSearch: (Stri
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(search, onSearch, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Αναζήτηση...") }, leadingIcon = { Icon(Icons.Default.Search, null) })
         Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("Οι καταχωρίσεις (${entries.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); FilledTonalButton(onClick = onAdd) { Icon(Icons.Default.Add, null); Text("Νέα") } }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("Οι καταχωρίσεις (${entries.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); TextButton(onClick = onManageCategories) { Icon(Icons.Default.Category, null); Text("Κατηγορίες") }; FilledTonalButton(onClick = onAdd) { Icon(Icons.Default.Add, null); Text("Νέα") } }
         Spacer(Modifier.height(8.dp))
         val filtered = entries.filter { (it.title + it.category + it.username + it.notes).contains(search, true) }
         if (filtered.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(if (entries.isEmpty()) "Το χρηματοκιβώτιο είναι άδειο.\nΠρόσθεσε την πρώτη καταχώριση." else "Δεν βρέθηκαν αποτελέσματα.", color = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f)) }
@@ -244,9 +246,9 @@ private fun VaultHome(entries: List<VaultEntry>, search: String, onSearch: (Stri
 }
 
 @Composable
-private fun EntryDialog(existing: VaultEntry?, onDismiss: () -> Unit, onSave: (VaultEntry) -> Unit) {
+private fun EntryDialog(existing: VaultEntry?, categories: List<String>, onDismiss: () -> Unit, onSave: (VaultEntry) -> Unit) {
     var title by remember { mutableStateOf(existing?.title ?: "") }
-    var category by remember { mutableStateOf(existing?.category ?: "Κωδικοί") }
+    var category by remember { mutableStateOf(existing?.category?.takeIf { it in categories } ?: categories.firstOrNull() ?: "Γενικά") }
     var username by remember { mutableStateOf(existing?.username ?: "") }
     var password by remember { mutableStateOf(existing?.password ?: "") }
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
@@ -254,12 +256,48 @@ private fun EntryDialog(existing: VaultEntry?, onDismiss: () -> Unit, onSave: (V
         text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(title, { title = it }, label = { Text("Τίτλος") }, singleLine = true)
             var expanded by remember { mutableStateOf(false) }
-            Box { OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text("Κατηγορία: $category") }; DropdownMenu(expanded, { expanded = false }) { listOf("Κωδικοί", "Σημειώσεις", "Τραπεζικά", "Έγγραφα", "Προσωπικά", "Γενικά").forEach { DropdownMenuItem(text = { Text(it) }, onClick = { category = it; expanded = false }) } } }
+            Box { OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text("Κατηγορία: $category") }; DropdownMenu(expanded, { expanded = false }) { categories.forEach { DropdownMenuItem(text = { Text(it) }, onClick = { category = it; expanded = false }) } } }
             OutlinedTextField(username, { username = it }, label = { Text("Username / Στοιχείο") }, singleLine = true)
             OutlinedTextField(password, { password = it }, label = { Text("Κωδικός / Αριθμός") }, singleLine = true)
             OutlinedTextField(notes, { notes = it }, label = { Text("Σημειώσεις") }, minLines = 2)
         } }, confirmButton = { Button(onClick = { if (title.isNotBlank()) onSave(VaultEntry(existing?.id ?: UUID.randomUUID().toString(), title.trim(), category, username, password, notes)) }, enabled = title.isNotBlank()) { Text("Αποθήκευση") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Ακύρωση") } })
 }
 
-private fun parseEntries(json: String): List<VaultEntry> = runCatching { val array = JSONArray(json); (0 until array.length()).map { VaultEntry.fromJson(array.getJSONObject(it)) } }.getOrDefault(emptyList())
-private fun entriesJson(entries: List<VaultEntry>) = JSONArray().apply { entries.forEach { put(it.toJson()) } }.toString()
+private val defaultCategories = listOf("Κωδικοί", "Σημειώσεις", "Τραπεζικά", "Έγγραφα", "Προσωπικά", "Γενικά")
+private fun loadVault(json: String): Pair<List<VaultEntry>, List<String>> = runCatching {
+    val root = JSONObject(json)
+    val array = root.optJSONArray("entries") ?: JSONArray()
+    val values = (0 until array.length()).map { VaultEntry.fromJson(array.getJSONObject(it)) }
+    val rawCategories = root.optJSONArray("categories")
+    val names = if (rawCategories == null) defaultCategories else (0 until rawCategories.length()).map { rawCategories.getString(it).trim() }.filter { it.isNotBlank() }.distinct()
+    values to names.ifEmpty { defaultCategories }
+}.getOrElse { runCatching { val a = JSONArray(json); (0 until a.length()).map { VaultEntry.fromJson(a.getJSONObject(it)) } to defaultCategories }.getOrDefault(emptyList<VaultEntry>() to defaultCategories) }
+private fun vaultJson(entries: List<VaultEntry>, categories: List<String>) = JSONObject()
+    .put("entries", JSONArray().apply { entries.forEach { put(it.toJson()) } })
+    .put("categories", JSONArray().apply { categories.forEach { put(it) } }).toString()
+
+@Composable
+private fun CategoryDialog(categories: List<String>, entries: List<VaultEntry>, onDismiss: () -> Unit, onSave: (List<String>, List<VaultEntry>) -> Unit) {
+    var edited by remember(categories) { mutableStateOf(categories) }
+    var newName by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<String?>(null) }
+    var renameValue by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<String?>(null) }
+    var renames by remember { mutableStateOf(emptyMap<String, String>()) }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Διαχείριση κατηγοριών") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(newName, { newName = it }, modifier = Modifier.weight(1f), singleLine = true, label = { Text("Νέα κατηγορία") })
+                IconButton(onClick = { val n = newName.trim(); if (n.isNotEmpty() && edited.none { it.equals(n, true) }) { edited = edited + n; newName = "" } }) { Icon(Icons.Default.Add, "Προσθήκη") }
+            }
+            edited.forEach { c -> Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(c, modifier = Modifier.weight(1f))
+                IconButton(onClick = { renameTarget = c; renameValue = c }) { Icon(Icons.Default.Edit, "Μετονομασία") }
+                IconButton(onClick = { if (edited.size > 1) deleteTarget = c }) { Icon(Icons.Default.Delete, "Διαγραφή") }
+            } }
+        } },
+        confirmButton = { TextButton(onClick = { val fallback = edited.first(); onSave(edited, entries.map { e -> val renamed = renames[e.category]; if (renamed != null) e.copy(category = renamed) else if (e.category in edited) e else e.copy(category = fallback) }); onDismiss() }) { Text("Αποθήκευση") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Ακύρωση") } })
+    renameTarget?.let { old -> AlertDialog(onDismissRequest = { renameTarget = null }, title = { Text("Μετονομασία κατηγορίας") }, text = { OutlinedTextField(renameValue, { renameValue = it }, singleLine = true) }, confirmButton = { TextButton(onClick = { val n = renameValue.trim(); if (n.isNotEmpty() && edited.none { it.equals(n, true) && it != old }) { edited = edited.map { if (it == old) n else it }; renames = renames + (old to n); renameTarget = null } }) { Text("Αποθήκευση") } }, dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Άκυρο") } }) }
+    deleteTarget?.let { target -> AlertDialog(onDismissRequest = { deleteTarget = null }, title = { Text("Διαγραφή κατηγορίας") }, text = { Text("Οι καταχωρίσεις θα μεταφερθούν στην πρώτη διαθέσιμη κατηγορία.") }, confirmButton = { TextButton(onClick = { edited = edited.filterNot { it == target }; deleteTarget = null }) { Text("Διαγραφή") } }, dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Ακύρωση") } }) }
+}
