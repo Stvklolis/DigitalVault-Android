@@ -18,6 +18,9 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -54,6 +57,8 @@ data class VaultEntry(val id: String, val title: String, val category: String, v
 @Composable
 private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: BiometricVault) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
     var dark by remember { mutableStateOf(true) }
     var master by remember { mutableStateOf<ByteArray?>(null) }
     var entries by remember { mutableStateOf(listOf<VaultEntry>()) }
@@ -111,9 +116,43 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                 AccessScreen(
                     exists = crypto.exists(), recoveryMode = recoveryMode,
                     onRecoveryMode = { recoveryMode = it },
-                    onCreate = { pin -> runCatching { recoveryToShow = crypto.create(pin).recoveryKey; master = crypto.unlockWithPin(pin); entries = emptyList() }.onFailure { error = it.message ?: "Σφάλμα δημιουργίας." } },
-                    onUnlock = { secret -> runCatching { master = if (recoveryMode) crypto.unlockWithRecovery(secret) else crypto.unlockWithPin(secret); loadVault(crypto.load(master!!)).also { entries = it.first; categories = it.second }; recoveryMode = false }.onFailure { error = it.message ?: "Αποτυχία ξεκλειδώματος." } },
-                    error = error, onErrorDismiss = { error = "" }, onValidationError = { error = it }, dark = dark, onTheme = { dark = !dark },
+                    onCreate = { pin ->
+                        if (!busy) scope.launch {
+                            busy = true
+                            try {
+                                val result = withContext(Dispatchers.IO) {
+                                    val recovery = crypto.create(pin).recoveryKey
+                                    val unlocked = crypto.unlockWithPin(pin)
+                                    recovery to unlocked
+                                }
+                                recoveryToShow = result.first
+                                master = result.second
+                                entries = emptyList()
+                                categories = defaultCategories
+                            } catch (e: Exception) {
+                                error = e.message ?: "Σφάλμα δημιουργίας."
+                            } finally { busy = false }
+                        }
+                    },
+                    onUnlock = { secret ->
+                        if (!busy) scope.launch {
+                            busy = true
+                            try {
+                                val loaded = withContext(Dispatchers.IO) {
+                                    val unlocked = if (recoveryMode) crypto.unlockWithRecovery(secret) else crypto.unlockWithPin(secret)
+                                    val vault = loadVault(crypto.load(unlocked))
+                                    Triple(unlocked, vault.first, vault.second)
+                                }
+                                master = loaded.first
+                                entries = loaded.second
+                                categories = loaded.third
+                                recoveryMode = false
+                            } catch (e: Exception) {
+                                error = e.message ?: "Αποτυχία ξεκλειδώματος."
+                            } finally { busy = false }
+                        }
+                    },
+                    error = error, onErrorDismiss = { error = "" }, onValidationError = { error = it }, dark = dark, onTheme = { dark = !dark }, busy = busy,
                     biometricAvailable = biometric.isAvailable(), biometricEnabled = biometricEnabled,
                     onBiometricUnlock = {
                         runCatching { biometric.beginUnlock() }.onSuccess { cipher ->
@@ -166,7 +205,7 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
 }
 
 @Composable
-private fun AccessScreen(exists: Boolean, recoveryMode: Boolean, onRecoveryMode: (Boolean) -> Unit, onCreate: (String) -> Unit, onUnlock: (String) -> Unit, error: String, onErrorDismiss: () -> Unit, onValidationError: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, biometricAvailable: Boolean, biometricEnabled: Boolean, onBiometricUnlock: () -> Unit) {
+private fun AccessScreen(exists: Boolean, recoveryMode: Boolean, onRecoveryMode: (Boolean) -> Unit, onCreate: (String) -> Unit, onUnlock: (String) -> Unit, error: String, onErrorDismiss: () -> Unit, onValidationError: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, busy: Boolean, biometricAvailable: Boolean, biometricEnabled: Boolean, onBiometricUnlock: () -> Unit) {
     var secret by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var show by remember { mutableStateOf(false) }
@@ -183,7 +222,7 @@ private fun AccessScreen(exists: Boolean, recoveryMode: Boolean, onRecoveryMode:
             visualTransformation = if (show || recoveryMode) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = if (recoveryMode) KeyboardType.Ascii else KeyboardType.NumberPassword), trailingIcon = { IconButton(onClick = { show = !show }) { Icon(Icons.Default.Visibility, "Show") } }, modifier = Modifier.fillMaxWidth())
         if (!exists) OutlinedTextField(confirm, { confirm = it }, label = { Text("Επιβεβαίωση PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(16.dp))
-        Button(onClick = { if (!exists) { if (secret != confirm) onValidationError("Τα PIN δεν είναι ίδια.") else onCreate(secret) } else onUnlock(secret) }, modifier = Modifier.fillMaxWidth().height(52.dp), enabled = secret.isNotBlank() && (exists || confirm.isNotBlank())) { Text(if (!exists) "Δημιουργία" else "Συνέχεια") }
+        Button(onClick = { if (!exists) { if (secret != confirm) onValidationError("Τα PIN δεν είναι ίδια.") else onCreate(secret) } else onUnlock(secret) }, modifier = Modifier.fillMaxWidth().height(52.dp), enabled = !busy && secret.isNotBlank() && (exists || confirm.isNotBlank())) { if (busy) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp) else Text(if (!exists) "Δημιουργία" else "Συνέχεια") }
         if (exists && biometricAvailable && biometricEnabled && !recoveryMode) {
             OutlinedButton(onClick = onBiometricUnlock, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Default.Fingerprint, null); Spacer(Modifier.width(8.dp)); Text("Βιομετρικό ξεκλείδωμα")
