@@ -1,0 +1,31 @@
+name: Package Source ZIP
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/package-source.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Create complete project archive
+        run: |
+          zip -r DigitalVault-Project-1.3.0.zip . \
+            -x ".git/*" ".gradle/*" "**/build/*"
+          unzip -t DigitalVault-Project-1.3.0.zip
+      - name: Upload source ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: DigitalVault-Project-1.3.0
+          path: DigitalVault-Project-1.3.0.zip
+          if-no-files-found: error
+          retention-days: 30
