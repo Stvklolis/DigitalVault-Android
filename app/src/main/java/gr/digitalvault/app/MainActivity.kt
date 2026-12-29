@@ -79,6 +79,8 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
         master?.fill(0)
         master = null
         entries = emptyList()
+        selectedCategory = null
+        search = ""
         revealIds = emptySet()
     }
 
