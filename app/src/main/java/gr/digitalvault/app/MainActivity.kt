@@ -64,6 +64,7 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
     var master by remember { mutableStateOf<ByteArray?>(null) }
     var entries by remember { mutableStateOf(listOf<VaultEntry>()) }
     var categories by remember { mutableStateOf(defaultCategories) }
+    var selectedCategory by remember { mutableStateOf<String?>(null) }
     var showCategories by remember { mutableStateOf(false) }
     var recoveryToShow by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf("") }
@@ -168,7 +169,9 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                 )
             } else {
                 VaultHome(
-                    entries = entries, search = search, onSearch = { search = it }, dark = dark, onTheme = { dark = !dark },
+                    entries = entries, categories = categories, selectedCategory = selectedCategory,
+                    onOpenFolder = { selectedCategory = it }, onBackToFolders = { selectedCategory = null },
+                    search = search, onSearch = { search = it }, dark = dark, onTheme = { dark = !dark },
                     revealIds = revealIds, onReveal = { id -> revealIds = if (id in revealIds) revealIds - id else revealIds + id },
                     onAdd = { editing = null; showAdd = true }, onEdit = { editing = it; showAdd = true },
                     onDelete = { item -> entries = entries.filterNot { it.id == item.id }; crypto.save(master!!, vaultJson(entries, categories)) },
@@ -186,7 +189,7 @@ private fun VaultApp(activity: MainActivity, crypto: VaultCrypto, biometric: Bio
                     biometricAvailable = biometric.isAvailable(), biometricEnabled = biometricEnabled,
                     onLock = lockVault, error = error, onErrorDismiss = { error = "" }, onManageCategories = { showCategories = true }
                 )
-                if (showAdd) EntryDialog(editing, categories, onDismiss = { showAdd = false }, onSave = { item ->
+                if (showAdd) EntryDialog(editing, categories, defaultCategory = selectedCategory ?: categories.firstOrNull() ?: "Γενικά", onDismiss = { showAdd = false }, onSave = { item ->
                     entries = if (entries.any { it.id == item.id }) entries.map { if (it.id == item.id) item else it } else entries + item
                     crypto.save(master!!, vaultJson(entries, categories)); showAdd = false
                 })
@@ -237,63 +240,108 @@ private fun AccessScreen(exists: Boolean, recoveryMode: Boolean, onRecoveryMode:
 }
 
 @Composable
-private fun VaultHome(entries: List<VaultEntry>, search: String, onSearch: (String) -> Unit, dark: Boolean, onTheme: () -> Unit, revealIds: Set<String>, onReveal: (String) -> Unit, onAdd: () -> Unit, onEdit: (VaultEntry) -> Unit, onDelete: (VaultEntry) -> Unit, onBackup: () -> Unit, onRestore: () -> Unit, onEnableBiometric: () -> Unit, onDisableBiometric: () -> Unit, biometricAvailable: Boolean, biometricEnabled: Boolean, onLock: () -> Unit, error: String, onErrorDismiss: () -> Unit, onManageCategories: () -> Unit) {
+private fun VaultHome(
+    entries: List<VaultEntry>, categories: List<String>, selectedCategory: String?,
+    onOpenFolder: (String) -> Unit, onBackToFolders: () -> Unit,
+    search: String, onSearch: (String) -> Unit, dark: Boolean, onTheme: () -> Unit,
+    revealIds: Set<String>, onReveal: (String) -> Unit, onAdd: () -> Unit,
+    onEdit: (VaultEntry) -> Unit, onDelete: (VaultEntry) -> Unit,
+    onBackup: () -> Unit, onRestore: () -> Unit,
+    onEnableBiometric: () -> Unit, onDisableBiometric: () -> Unit,
+    biometricAvailable: Boolean, biometricEnabled: Boolean, onLock: () -> Unit,
+    error: String, onErrorDismiss: () -> Unit, onManageCategories: () -> Unit
+) {
     var confirmRestore by remember { mutableStateOf(false) }
+    val folderEntries = selectedCategory?.let { folder -> entries.filter { it.category == folder } }.orEmpty()
+    val filtered = folderEntries.filter { (it.title + it.username + it.notes).contains(search, true) }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text("ΤΟ ΨΗΦΙΑΚΟ ΜΟΥ", style = MaterialTheme.typography.titleMedium); Text("ΧΡΗΜΑΤΟΚΙΒΩΤΙΟ", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge) }
+            if (selectedCategory != null) IconButton(onClick = { onBackToFolders(); onSearch("") }) { Icon(Icons.Default.ArrowBack, "Πίσω στους φακέλους") }
+            Column(Modifier.weight(1f)) {
+                Text("ΤΟ ΨΗΦΙΑΚΟ ΜΟΥ", style = MaterialTheme.typography.titleMedium)
+                Text(if (selectedCategory == null) "ΦΑΚΕΛΟΙ" else selectedCategory, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
+            }
             IconButton(onClick = onTheme) { Icon(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode, "Theme") }
             IconButton(onClick = onLock) { Icon(Icons.Default.Lock, "Lock") }
         }
-        Spacer(Modifier.height(14.dp))
-        if (biometricAvailable) {
-            TextButton(onClick = if (biometricEnabled) onDisableBiometric else onEnableBiometric, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Fingerprint, null); Spacer(Modifier.width(6.dp))
-                Text(if (biometricEnabled) "Απενεργοποίηση βιομετρικού" else "Ενεργοποίηση βιομετρικού ξεκλειδώματος")
-            }
+        Spacer(Modifier.height(12.dp))
+        if (biometricAvailable) TextButton(onClick = if (biometricEnabled) onDisableBiometric else onEnableBiometric, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Fingerprint, null); Spacer(Modifier.width(6.dp))
+            Text(if (biometricEnabled) "Απενεργοποίηση βιομετρικού" else "Ενεργοποίηση βιομετρικού ξεκλειδώματος")
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = onBackup, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Backup, null); Spacer(Modifier.width(6.dp)); Text("Backup") }
             OutlinedButton(onClick = { confirmRestore = true }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Restore, null); Spacer(Modifier.width(6.dp)); Text("Επαναφορά") }
         }
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(search, onSearch, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Αναζήτηση...") }, leadingIcon = { Icon(Icons.Default.Search, null) })
-        Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("Οι καταχωρίσεις (${entries.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); TextButton(onClick = onManageCategories) { Icon(Icons.Default.Category, null); Text("Κατηγορίες") }; FilledTonalButton(onClick = onAdd) { Icon(Icons.Default.Add, null); Text("Νέα") } }
-        Spacer(Modifier.height(8.dp))
-        val filtered = entries.filter { (it.title + it.category + it.username + it.notes).contains(search, true) }
-        if (filtered.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(if (entries.isEmpty()) "Το χρηματοκιβώτιο είναι άδειο.\nΠρόσθεσε την πρώτη καταχώριση." else "Δεν βρέθηκαν αποτελέσματα.", color = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f)) }
-        else LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(filtered, key = { it.id }) { item ->
-                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                    Column(Modifier.padding(14.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(item.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
-                            IconButton(onClick = { onEdit(item) }) { Icon(Icons.Default.Edit, "Edit") }
-                            IconButton(onClick = { onDelete(item) }) { Icon(Icons.Default.Delete, "Delete") }
+        if (selectedCategory == null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Οι φάκελοί μου (${categories.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                TextButton(onClick = onManageCategories) { Icon(Icons.Default.FolderOpen, null); Text("Διαχείριση") }
+            }
+            if (categories.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("Δεν υπάρχουν φάκελοι. Δημιούργησε έναν από τη Διαχείριση.")
+            } else LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(categories, key = { it }) { folder ->
+                    val count = entries.count { it.category == folder }
+                    Card(onClick = { onOpenFolder(folder) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(34.dp))
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(folder, style = MaterialTheme.typography.titleMedium)
+                                Text("$count στοιχεία", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f))
+                            }
+                            Icon(Icons.Default.ChevronRight, null)
                         }
-                        if (item.username.isNotBlank()) Text("Username: ${item.username}")
-                        if (item.password.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) { Text("Password: "); Text(if (item.id in revealIds) item.password else "••••••••", modifier = Modifier.weight(1f)); IconButton(onClick = { onReveal(item.id) }) { Icon(if (item.id in revealIds) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Reveal") } }
-                        if (item.notes.isNotBlank()) Text(item.notes, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        } else {
+            OutlinedTextField(search, onSearch, modifier = Modifier.fillMaxWidth(), singleLine = true,
+                placeholder = { Text("Αναζήτηση στον φάκελο...") }, leadingIcon = { Icon(Icons.Default.Search, null) })
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Στοιχεία (${folderEntries.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                FilledTonalButton(onClick = onAdd) { Icon(Icons.Default.Add, null); Text("Νέο στοιχείο") }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (filtered.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(if (folderEntries.isEmpty()) "Ο φάκελος είναι άδειος.\nΠρόσθεσε το πρώτο στοιχείο." else "Δεν βρέθηκαν αποτελέσματα.",
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f))
+            } else LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(filtered, key = { it.id }) { item ->
+                    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) { Text(item.title, style = MaterialTheme.typography.titleMedium) }
+                                IconButton(onClick = { onEdit(item) }) { Icon(Icons.Default.Edit, "Edit") }
+                                IconButton(onClick = { onDelete(item) }) { Icon(Icons.Default.Delete, "Delete") }
+                            }
+                            if (item.username.isNotBlank()) Text("Username: ${item.username}")
+                            if (item.password.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Password: ")
+                                Text(if (item.id in revealIds) item.password else "••••••••", modifier = Modifier.weight(1f))
+                                IconButton(onClick = { onReveal(item.id) }) { Icon(if (item.id in revealIds) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Reveal") }
+                            }
+                            if (item.notes.isNotBlank()) Text(item.notes, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
         }
-        if (confirmRestore) AlertDialog(
-            onDismissRequest = { confirmRestore = false },
-            title = { Text("Επαναφορά αντιγράφου") },
+        if (confirmRestore) AlertDialog(onDismissRequest = { confirmRestore = false }, title = { Text("Επαναφορά αντιγράφου") },
             text = { Text("Τα υπάρχοντα δεδομένα θα αντικατασταθούν από το κρυπτογραφημένο αντίγραφο. Συνέχεια;") },
             confirmButton = { TextButton(onClick = { confirmRestore = false; onRestore() }) { Text("Συνέχεια") } },
-            dismissButton = { TextButton(onClick = { confirmRestore = false }) { Text("Ακύρωση") } }
-        )
+            dismissButton = { TextButton(onClick = { confirmRestore = false }) { Text("Ακύρωση") } })
         if (error.isNotBlank()) AlertDialog(onDismissRequest = onErrorDismiss, confirmButton = { TextButton(onClick = onErrorDismiss) { Text("OK") } }, text = { Text(error) })
     }
 }
 
 @Composable
-private fun EntryDialog(existing: VaultEntry?, categories: List<String>, onDismiss: () -> Unit, onSave: (VaultEntry) -> Unit) {
+private fun EntryDialog(existing: VaultEntry?, categories: List<String>, defaultCategory: String, onDismiss: () -> Unit, onSave: (VaultEntry) -> Unit) {
     var title by remember { mutableStateOf(existing?.title ?: "") }
-    var category by remember { mutableStateOf(existing?.category?.takeIf { it in categories } ?: categories.firstOrNull() ?: "Γενικά") }
+    var category by remember { mutableStateOf(existing?.category?.takeIf { it in categories } ?: defaultCategory) }
     var username by remember { mutableStateOf(existing?.username ?: "") }
     var password by remember { mutableStateOf(existing?.password ?: "") }
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
